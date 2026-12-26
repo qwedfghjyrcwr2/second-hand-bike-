@@ -1,0 +1,161 @@
+﻿校园二手交易（自行车 / 电动车）平台 —— 运行环境与配置说明
+项目：基于微服务的校园二手交易自行车电动车平台（campus-secondhand 1.0.0）
+
+一、运行环境
+----------------------------------------------------------
+1. JDK：17（pom.xml 中 java.version=17，Spring Boot 3.x 最低要求 JDK 17，不兼容 JDK 8）
+2. 构建工具：Maven 3.6.3 及以上；也可直接使用项目自带的 mvnw / mvnw.cmd，无需本地安装 Maven
+3. 技术栈版本：
+   - Spring Boot 3.3.7
+   - Spring Cloud 2023.0.4
+   - Spring Cloud Alibaba 2023.0.3.2
+   - MyBatis Spring Boot Starter 3.0.3
+   - springdoc-openapi 2.6.0（Swagger UI）
+   - MySQL Connector/J（随 Spring Boot 版本管理）
+4. 注册中心：Nacos 2.x（默认地址 127.0.0.1:8848）
+   - 注意：Nacos 2.x 除 8848 外还需开放 9848、9849 两个 gRPC 端口，否则服务注册会失败
+5. 数据库：MySQL 8.0（字符集 utf8mb4；5.7 的 CHECK 约束不会生效，建议使用 8.0）
+6. 操作系统：Windows / Linux / macOS 均可
+   - Windows 下 scripts 目录中的脚本需用 PowerShell 7（pwsh）执行
+7. 浏览器：Chrome / Edge 等现代浏览器，用于访问 Swagger UI 和接口测试工具
+
+二、配置要求
+----------------------------------------------------------
+1. 端口占用（四个服务 + 注册中心）
+   - user-service     8081
+   - product-service  8082
+   - order-service    8083
+   - gateway-service  8084（统一对外入口）
+   - Nacos            8848（另需 9848、9849）
+
+2. 可通过环境变量覆盖的配置项（括号内为默认值）
+   - SERVER_PORT       各服务监听端口（8081 / 8082 / 8083 / 8084）
+   - NACOS_ADDR        Nacos 地址（127.0.0.1:8848）
+   - MYSQL_HOST        数据库主机（127.0.0.1）
+   - MYSQL_PORT        数据库端口（3306）
+   - MYSQL_USERNAME    数据库账号（root）
+   - MYSQL_PASSWORD    数据库密码（123456）
+   说明：默认值是实训环境用的弱口令，部署到其他机器时请通过环境变量改掉，不要直接改仓库里的 yml。
+
+3. 连接池与连接参数（已在 yml 中固定）
+   - HikariCP：maximum-pool-size 10，minimum-idle 2
+   - JDBC 参数：useUnicode=true、characterEncoding=utf8、serverTimezone=Asia/Shanghai、useSSL=false、allowPublicKeyRetrieval=true
+
+4. 启动顺序（必须遵守）
+   MySQL 8.0 → Nacos（8848）→ user-service、product-service、order-service → gateway-service
+   说明：网关通过服务名 lb:// 转发，服务未注册到 Nacos 时网关会返回 503。
+
+5. 统一访问入口
+   - 外部地址：http://localhost:8084/api/yzz/...
+   - 网关 StripPrefix=1，去掉 /api 后按服务名负载均衡转发
+     例：http://localhost:8084/api/yzz/users/login → user-service 的 /yzz/users/login
+   - 路由前缀：/api/yzz/users/**、/api/yzz/products/**、/api/yzz/categories/**、/api/yzz/orders/**
+   - /yzz/internal/** 为服务间内部接口，网关不对外暴露
+
+6. 各服务端口与接口清单
+   先说清楚两种访问写法：直连服务是 http://localhost:端口 + 下面的路径，走网关是 http://localhost:8084/api + 下面的路径。同一个接口两种写法指向同一个方法，直连只是绕过网关，网关上的跨域、负载均衡都不生效，所以正式测试一律走 8084。
+
+   6.1 用户服务（8081，路径前缀 /yzz/users）
+   - 注册：POST /yzz/users/register，请求体传 username、password、nickname，注册后角色固定 buyer、状态 1
+   - 登录：POST /yzz/users/login，请求体传 username、password，返回用户信息；被禁用的用户登录会被拒绝
+   - 查询用户：GET /yzz/users/{id}，返回内容不含密码
+   - 修改用户：PUT /yzz/users/{id}，只能改昵称和联系电话，需本人或管理员
+   - 修改状态：PUT /yzz/users/{id}/status，请求体传 status，1 启用、0 禁用，仅管理员
+   - 查询状态：GET /yzz/users/{id}/status，本来是给商品服务、订单服务远程调用判断用户是否有效用的
+   举例：登录接口直连是 http://localhost:8081/yzz/users/login，走网关是 http://localhost:8084/api/yzz/users/login
+
+   6.2 商品服务（8082，路径前缀 /yzz/products 和 /yzz/categories）
+   - 发布商品：POST /yzz/products，卖家编号取自请求头 X-User-Id，发布后状态是 pending（待审核），要管理员审核通过才上架
+   - 商品列表：GET /yzz/products，支持 pageNum、pageSize（每页最多 100）、name 模糊查询、categoryId、sellerId、minPrice、maxPrice、status
+   - 商品详情：GET /yzz/products/{id}，返回状态和锁定订单编号
+   - 修改商品：PUT /yzz/products/{id}，只有待审核、在售的商品能改，需发布者或管理员
+   - 删除商品：DELETE /yzz/products/{id}，已锁定、已售出的不能删
+   - 商品审核：PUT /yzz/products/{id}/audit，仅管理员，通过变 on_sale，不通过变 offline
+   - 商品下架：PUT /yzz/products/{id}/offline，发布者或管理员可把待审核、在售的商品下架
+   - 分类列表：GET /yzz/categories，可带 status，传 1 只查启用，不传查全部
+   - 新增分类：POST /yzz/categories，仅管理员，分类名不能重复
+
+   6.3 订单服务（8083，路径前缀 /yzz/orders）
+   - 创建订单：POST /yzz/orders，买家编号取自请求头 X-User-Id；会校验买家状态、商品必须在售且不能是自己发布的，先锁定商品再生成订单，金额以商品服务返回的价格为准
+   - 订单详情：GET /yzz/orders/{id}，只有买家、卖家、管理员能看
+   - 订单列表：GET /yzz/orders，支持 pageNum、pageSize、orderNo、status；普通用户只能查到与自己相关的订单，管理员可以按 buyerId、sellerId 查
+   - 取消订单：PUT /yzz/orders/{id}/cancel，只有待交易（unpaid）能取消，取消后商品恢复 on_sale
+   - 确认交易：PUT /yzz/orders/{id}/confirm，确认后订单变 paid、商品变 sold，已完成或已取消的不能重复确认
+
+   6.4 内部接口（不经过网关，只给订单服务调用）
+   商品服务另外提供 PUT /yzz/internal/products/{id}/lock、/unlock、/confirm-sold 三个内部接口，分别用于下单锁商品、取消订单解锁、确认交易后置为已售出。网关没有给这三个路径配路由，从 8084 访问会 404，只能在服务之间通过服务名调用，或者本地直连 8082 调试。
+
+   6.5 请求头与身份
+   项目没做真实的 token 登录，身份靠请求头传：X-User-Id 是当前用户编号，X-User-Role 是 buyer / seller / admin，不传角色默认按 buyer 处理。要测卖家操作就在请求头写 X-User-Id: 3、X-User-Role: seller；测管理员写 X-User-Id: 5、X-User-Role: admin。登录接口只校验密码并返回用户信息、不签发 token，所以调后续接口时这两个请求头要自己带上，不带就会返回 401。
+
+   6.6 返回格式
+   所有接口统一返回 code、message、data 三段，code 与 HTTP 状态码保持一致：200 成功、400 请求参数错误、401 未登录（缺 X-User-Id 时）、403 无权操作、404 资源不存在、409 当前状态不允许该操作、422 业务规则校验失败、500 服务内部错误、503 依赖服务不可用（网关找不到对应服务）。分页接口的 data 固定是 total、pageNum、pageSize、pages、list 五个字段。
+
+7. 接口文档
+   - 各服务 Swagger UI：http://localhost:8081/swagger-ui.html（8082、8083 同理）
+   - OpenAPI JSON：/v3/api-docs
+
+8. 日志与编码
+   - 控制台编码 UTF-8，日志级别 com.yzz = info
+   - 源码、SQL 文件统一 UTF-8 编码，导入数据库前确认客户端编码为 utf8mb4
+
+三、数据库配置
+----------------------------------------------------------
+1. 按微服务拆成三个逻辑库，每个服务只连自己的库，不做跨库直连
+   - campus_user      sys_user（用户信息表）
+   - campus_product   product_category（商品分类表）、product（商品信息表）
+   - campus_order     trade_order（订单信息表）
+
+2. 默认连接信息
+   - 地址：127.0.0.1:3306
+   - 账号：root
+   - 密码：******
+   - 三个库统一：CHARACTER SET utf8mb4 / COLLATE utf8mb4_general_ci
+
+3. 建库建表方式（二选一）
+   - 方式一（推荐，空库一键执行）：mysql -uroot -p < sql/schema.sql
+     只建库建表，含主键、唯一约束、CHECK 约束、索引，不含业务数据
+   - 方式二（带初始化数据）：mysql -uroot -p < sql/init.sql
+     建库建表 + 预置测试数据（5 个用户、2 个分类、6 个商品、3 条订单）
+   - 也可用 Navicat / DataGrip 等客户端新建空查询，整段粘贴执行
+
+4. 设计约定
+   - 跨服务只用编号做逻辑关联（seller_id / buyer_id / product_id / locked_order_no），不建跨库外键
+   - 金额统一 DECIMAL(10,2)，不使用 float/double
+   - 所有表含主键、create_time、update_time；状态字段取值在注释和 CHECK 约束中明确
+
+5. 初始账号（执行 init.sql 后可用，密码均为 123456）
+   - user01   / 123456  买家（正常）
+   - user02   / 123456  买家（已禁用，状态 2）
+   - seller01 / 123456  卖家（正常）
+   - seller02 / 123456  卖家（已禁用）
+   - admin01  / 123456  管理员
+
+6. 注意事项
+   - init.sql 使用 CREATE TABLE IF NOT EXISTS，重复执行会因唯一约束报主键/唯一键冲突，需先 DROP DATABASE 再执行
+   - schema.sql 含 DROP TABLE IF EXISTS，会清空同名表结构和数据，生产环境不要直接跑
+   - 表间状态值：商品 on_sale / 订单 unpaid、paid 等，修改时保持与代码常量一致
+
+7. 状态字段完整取值（和代码里的常量对得上，写用例时按这个来）
+   - 用户角色 sys_user.role：buyer（普通用户，既能买也能卖）、seller（卖家）、admin（管理员）
+   - 用户状态 sys_user.status：1 正常，0 或其他非 1 的值都按禁用处理（init.sql 里 user02、seller02 就是 2，属于禁用）
+   - 商品状态 product.status：pending 待审核、on_sale 在售、locked 已锁定（被有效订单占用）、sold 已售出、offline 已下架；待审核和在售可以改，待审核、在售、已下架可以删
+   - 订单状态 trade_order.status：unpaid 待交易、paid 已完成、cancelled 已取消；接口入参也兼容 pending、completed、canceled 这些别名，会统一转成库里的值
+   - 金额字段一律 DECIMAL(10,2)，代码里用 BigDecimal 接收，不要用 double
+
+四、常见问题
+----------------------------------------------------------
+1. 启动报 Nacos 连接失败：确认 Nacos 已启动、8848/9848/9849 端口通、NACOS_ADDR 正确
+2. 网关 503：对应服务未启动或未注册到 Nacos，检查服务名与 yml 中 spring.application.name 是否一致
+3. 中文乱码：确认数据库、表、连接串、控制台均为 UTF-8
+4. 数据库连接被拒：确认 MySQL 已启动、账号密码正确、allowPublicKeyRetrieval=true 未被删掉（MySQL 8 默认 caching_sha2_password）
+5. 端口冲突：用 SERVER_PORT 环境变量改端口，但网关路由与文档中的地址需同步调整
+
+五、项目附带资源与验证方法
+----------------------------------------------------------
+1. docs/apifox-collection.json：Apifox 接口集合，覆盖用户、商品、分类、订单全部接口，导入 Apifox 后把变量 baseUrl 的值改成 http://localhost:8084/api/yzz 就能直接调（集合里的路径写的是 /users/login 这种相对路径）
+2. docs/openapi/ 下三个 json：user-api、product-api、order-api 的 OpenAPI 描述，可导入 Apifox 或 Postman 生成接口列表
+3. scripts/verify.ps1：接口回归脚本，先把 Nacos 和四个服务都启动，再执行 pwsh -NoProfile -File scripts/verify.ps1，脚本会自己注册测试用户、发布测试商品、下单，跑完按提示去数据库清理测试数据
+4. scripts/perf-test.ps1：并发验证脚本，对 GET /api/yzz/products 先预热 20 次再打 300 次并发，输出成功数和耗时，需要 PowerShell 7
+5. 单元测试：user-service、product-service、order-service 的 src/test 下有 Service 层测试和集成测试，在项目根目录执行 mvn test 或 mvnw.cmd test 就能跑
+
